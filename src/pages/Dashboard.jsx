@@ -1,16 +1,10 @@
 /* eslint-disable no-unused-vars */
 import React, { useState, useEffect } from 'react';
 import { signOut } from "firebase/auth";
-import { auth, db } from "../firebase";
+import app, { auth, db } from "../firebase";
 import { useNavigate } from "react-router-dom";
-import {
-  doc,
-  getDoc,
-  collection,
-  query,
-  where,
-  getDocs
-} from "firebase/firestore";
+import { doc, getDoc } from "firebase/firestore";
+import { getDatabase, onValue, ref } from "firebase/database";
 import {
   ChevronDown, Bell, Settings, User, Map, TrendingDown, TrendingUp,
   Droplet, AlertTriangle, Activity, Zap, Wind, Cloud, Gauge,
@@ -18,16 +12,79 @@ import {
   CheckCircle, AlertCircle, PlusCircle, MinusCircle,
   LayoutDashboard, Radio, LineChart, BookOpen, FileText
 } from 'lucide-react';
+import { CartesianGrid, Line, LineChart as DepthLineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import Reports from './Reports';
+
+const DEPTH_HISTORY_LIMIT = 120;
+const SENSOR_DATABASE_URL = process.env.REACT_APP_FIREBASE_DATABASE_URL?.trim();
+const SENSOR_PATH = process.env.REACT_APP_FIREBASE_SENSOR_PATH?.trim() || 'latest';
+
+function readNonNegativeNumber(value) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) {
+    return null;
+  }
+
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+
+function readDepthCm(reading) {
+  return readNonNegativeNumber(reading?.depth ?? reading?.distance_cm);
+}
+
+function formatReadingTime(time) {
+  return new Date(time).toLocaleTimeString();
+}
+
+function WaterDepthChart({ readings }) {
+  return (
+    <section className="bg-gradient-to-br from-slate-900/50 via-slate-800/30 to-slate-900/50 rounded-2xl border border-cyan-500/20 p-6">
+      <h3 className="text-white font-semibold text-lg">Water Depth vs. Time</h3>
+      <p className="mt-1 mb-4 text-xs text-slate-400">Latest readings received during this session</p>
+      {readings.length === 0 ? (
+        <p className="flex h-64 items-center justify-center text-sm text-slate-400">Waiting for water depth data…</p>
+      ) : (
+        <div className="h-64 min-w-0">
+          <ResponsiveContainer width="100%" height="100%">
+            <DepthLineChart data={readings} margin={{ top: 8, right: 16, bottom: 16 }}>
+              <CartesianGrid stroke="#334155" strokeDasharray="3 3" />
+              <XAxis
+                dataKey="receivedAt"
+                type="number"
+                domain={['dataMin - 1000', 'dataMax + 1000']}
+                tickFormatter={formatReadingTime}
+                label={{ value: 'Time received', position: 'insideBottom', offset: -10, fill: '#94a3b8' }}
+                stroke="#94a3b8"
+              />
+              <YAxis
+                domain={['auto', 'auto']}
+                label={{ value: 'Depth (cm)', angle: -90, position: 'insideLeft', fill: '#94a3b8' }}
+                stroke="#94a3b8"
+              />
+              <Tooltip
+                labelFormatter={formatReadingTime}
+                formatter={depth => [`${depth} cm`, 'Water depth']}
+                contentStyle={{ background: '#0f172a', border: '1px solid #164e63' }}
+                itemStyle={{ color: '#67e8f9' }}
+                labelStyle={{ color: '#e2e8f0' }}
+              />
+              <Line dataKey="depthCm" stroke="#22d3ee" strokeWidth={2} dot={{ r: 3 }} isAnimationActive={false} />
+            </DepthLineChart>
+          </ResponsiveContainer>
+        </div>
+      )}
+    </section>
+  );
+}
 
 export default function SmartGroundwaterDashboard() {
   const navigate = useNavigate();
 
   // ── User & Sensor State ──────────────────────────────────────────────────
   const [userData, setUserData] = useState(null);
-  const [sensors, setSensors] = useState([]);
-  const [selectedSensorId, setSelectedSensorId] = useState(null); // stores ID string only
-  const [loading, setLoading] = useState(true);
+  const [latestReading, setLatestReading] = useState(null);
+  const [depthReadings, setDepthReadings] = useState([]);
+  const [sensorMessage, setSensorMessage] = useState('Waiting for a sensor reading…');
 
   // ── Simulated real-time fallback values ───────────────────────────────────
   const [time, setTime] = useState(new Date());
@@ -42,8 +99,10 @@ export default function SmartGroundwaterDashboard() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [currentTab, setCurrentTab] = useState('dashboard');
 
-  // ── Derived active sensor (safe) ─────────────────────────────────────────
-  const activeSensor = sensors.find(s => s.id === selectedSensorId) || null;
+  const depthCm = readDepthCm(latestReading);
+  const distanceFt = readNonNegativeNumber(latestReading?.distance_ft);
+  const uptimeMs = readNonNegativeNumber(latestReading?.uptime_ms);
+  const sensorStatus = typeof latestReading?.sensor_status === 'string' ? latestReading.sensor_status : '';
 
   // ── Logout ────────────────────────────────────────────────────────────────
   const handleLogout = async () => {
@@ -79,31 +138,32 @@ export default function SmartGroundwaterDashboard() {
     loadUser();
   }, []);
 
-  // ── Load sensors belonging to this user ──────────────────────────────────
   useEffect(() => {
-    const loadSensors = async () => {
-      if (!auth.currentUser) {
-        setLoading(false);
-        return;
-      }
-      try {
-        const q = query(
-          collection(db, "sensors"),
-          where("ownerUid", "==", auth.currentUser.uid)
-        );
-        const snapshot = await getDocs(q);
-        const sensorList = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
-        setSensors(sensorList);
-        if (sensorList.length > 0) {
-          setSelectedSensorId(sensorList[0].id); // store ID string only
+    if (!SENSOR_DATABASE_URL) {
+      setSensorMessage('The Firebase Realtime Database URL is missing.');
+      return;
+    }
+
+    try {
+      const sensorRef = ref(getDatabase(app, SENSOR_DATABASE_URL), SENSOR_PATH);
+      return onValue(sensorRef, snapshot => {
+        const reading = snapshot.val();
+        const depth = readDepthCm(reading);
+        setLatestReading(reading);
+        setSensorMessage(depth === null ? 'Waiting for a valid depth reading…' : '');
+        if (depth !== null) {
+          const point = { receivedAt: Date.now(), depthCm: depth };
+          setDepthReadings(previous => [...previous, point].slice(-DEPTH_HISTORY_LIMIT));
         }
-      } catch (err) {
-        console.error("Failed to load sensors:", err);
-      } finally {
-        setLoading(false);
-      }
-    };
-    loadSensors();
+      }, error => {
+        console.error('Realtime Database sensor subscription failed:', error);
+        setLatestReading(null);
+        setSensorMessage('Cannot read the sensor feed. Check Realtime Database permissions for your account.');
+      });
+    } catch (error) {
+      console.error('Invalid Realtime Database sensor configuration:', error);
+      setSensorMessage('Check the configured Realtime Database URL and sensor path.');
+    }
   }, []);
 
   // ── Navigation items ──────────────────────────────────────────────────────
@@ -228,17 +288,10 @@ export default function SmartGroundwaterDashboard() {
 
         <div className="flex items-center gap-4">
           <div className="flex-1 flex items-center gap-3">
-            <div className="relative w-8 h-8">
-              <div className="absolute inset-0 rounded border-2 border-cyan-400">
-                <div
-                  className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-cyan-400/30 to-transparent transition-all"
-                  style={{ height: `${parseFloat(activeSensor?.tankLevel) || 0}%` }}
-                />
-              </div>
-            </div>
+            <div className="w-8 h-8 rounded border-2 border-cyan-400" />
             <div>
               <p className="text-white font-semibold">Storage Tank</p>
-              <p className="text-slate-400 text-sm">{(parseFloat(activeSensor?.tankLevel) || 0).toFixed(1)}% Capacity</p>
+              <p className="text-slate-400 text-sm">Capacity unavailable</p>
             </div>
           </div>
           <div className="text-cyan-400 text-2xl animate-pulse">↓</div>
@@ -250,7 +303,7 @@ export default function SmartGroundwaterDashboard() {
             <div>
               <p className="text-white font-semibold">Pump Status</p>
               <p className={`text-sm ${pumpStatus === 'running' ? 'text-green-400' : 'text-slate-400'}`}>
-                {pumpStatus === 'running' ? '● RUNNING' : '● STANDBY'} • {(parseFloat(activeSensor?.flowRate) || 0).toFixed(1)} L/min
+                {pumpStatus === 'running' ? '● RUNNING' : '● STANDBY'}
               </p>
             </div>
           </div>
@@ -274,7 +327,7 @@ export default function SmartGroundwaterDashboard() {
             <div>
               <p className="text-white font-semibold">Groundwater Aquifer</p>
               <p className="text-slate-400 text-sm">
-                Level: {(parseFloat(activeSensor?.waterLevel) || 0).toFixed(1)} m • Status: Improving
+                Depth: {depthCm === null ? 'Unavailable' : `${depthCm.toFixed(2)} cm`}
               </p>
             </div>
           </div>
@@ -336,45 +389,6 @@ export default function SmartGroundwaterDashboard() {
       ))}
     </div>
   );
-
-  // ══════════════════════════════════════════════════════════════════════════
-  // LOADING / EMPTY STATES
-  // ══════════════════════════════════════════════════════════════════════════
-
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-slate-950 text-white flex items-center justify-center">
-        <div className="text-center space-y-4">
-          <div className="w-12 h-12 border-4 border-cyan-500 border-t-transparent rounded-full animate-spin mx-auto" />
-          <p className="text-slate-400 text-lg">Connecting to Firestore…</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (sensors.length === 0) {
-    return (
-      <div className="min-h-screen bg-slate-950 text-white flex items-center justify-center">
-        <div className="text-center space-y-4 max-w-sm">
-          <Droplet className="mx-auto text-cyan-400" size={48} />
-          <p className="text-cyan-400 text-xl font-semibold">No Sensors Found</p>
-          <p className="text-slate-400 text-sm">
-            No sensors are registered to your account. Please add a sensor in Settings or contact your administrator.
-          </p>
-          <button
-            onClick={handleLogout}
-            className="mt-4 px-6 py-2 bg-red-600 hover:bg-red-700 rounded-lg text-white text-sm"
-          >
-            Logout
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  // ══════════════════════════════════════════════════════════════════════════
-  // MAIN RENDER
-  // ══════════════════════════════════════════════════════════════════════════
 
   return (
     <div className="min-h-screen bg-slate-950 text-white overflow-hidden">
@@ -450,39 +464,20 @@ export default function SmartGroundwaterDashboard() {
                 <h1 className="text-xl font-bold bg-gradient-to-r from-cyan-400 to-blue-400 bg-clip-text text-transparent">
                   Smart Groundwater Recharge &amp; Monitoring
                 </h1>
-                <p className="text-xs text-slate-400">Final Year Civil Engineering Project</p>
+                <p className="text-xs text-slate-400">Live sensor readings from Firebase Realtime Database. Other dashboard metrics and charts use sample data.</p>
                 {userData && (
                   <p className="text-xs text-cyan-300 mt-0.5">Welcome, {userData.name}</p>
                 )}
               </div>
             </div>
 
-            {/* Right: sensor dropdown + clock + status + logout */}
+            {/* Right: clock + logout */}
             <div className="flex items-center gap-4">
-
-              {/* Sensor selector */}
-              <select
-                value={selectedSensorId || ""}
-                onChange={e => setSelectedSensorId(e.target.value)}
-                className="bg-slate-800 text-white px-3 py-2 rounded-lg border border-cyan-500/50 focus:border-cyan-400 focus:outline-none text-sm"
-              >
-                {sensors.map(sensor => (
-                  <option key={sensor.id} value={sensor.id}>
-                    {sensor.sensorId || sensor.id}
-                  </option>
-                ))}
-              </select>
 
               {/* Clock */}
               <div className="text-right hidden sm:block">
                 <p className="text-sm font-semibold text-white">{time.toLocaleTimeString()}</p>
                 <p className="text-xs text-slate-400">{time.toLocaleDateString()}</p>
-              </div>
-
-              {/* System active badge */}
-              <div className="px-3 py-1 rounded-lg bg-green-500/20 border border-green-500/30 flex items-center gap-2">
-                <div className="w-2 h-2 bg-green-400 rounded-full animate-pulse" />
-                <span className="text-xs font-semibold text-green-400">ACTIVE</span>
               </div>
 
               {/* Bell */}
@@ -506,6 +501,9 @@ export default function SmartGroundwaterDashboard() {
           {/* ── Page content ──────────────────────────────────────────── */}
           <div className="flex-1 overflow-y-auto">
             <div className="p-8">
+              {sensorMessage && (currentTab === 'dashboard' || currentTab === 'monitoring') && (
+                <p role="status" className="mb-4 text-sm text-amber-300">{sensorMessage}</p>
+              )}
 
               {/* ── DASHBOARD ── */}
               {currentTab === 'dashboard' && (
@@ -514,14 +512,11 @@ export default function SmartGroundwaterDashboard() {
                     <h2 className="text-xl font-bold text-white mb-6">System Overview</h2>
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
                       <MetricCard
-                        title="Groundwater Level"
-                        value={parseFloat(activeSensor?.waterLevel) || 0}
-                        unit="m"
+                        title="Live Water Depth"
+                        value={depthCm ?? '—'}
+                        unit={depthCm === null ? '' : 'cm'}
                         icon={Droplet}
-                        trend="down"
-                        trendValue="0.12m"
                         color="from-cyan-500 to-blue-500"
-                        status="warning"
                       />
                       <MetricCard
                         title="Decline Rate"
@@ -558,7 +553,7 @@ export default function SmartGroundwaterDashboard() {
                   </div>
 
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                    <ChartSimulation title="Water Table Trend (24h)"  data={[42,43,44,44.5,45,45.5,45.8,46,46.2,45.9,45.7,45.5,45.3]} />
+                    <WaterDepthChart readings={depthReadings} />
                     <ChartSimulation title="Recharge Volume (24h)"    data={[20,35,45,65,72,68,62,55,48,42,35,28,22]} />
                   </div>
 
@@ -566,7 +561,6 @@ export default function SmartGroundwaterDashboard() {
                     <h2 className="text-xl font-bold text-white mb-6">System Performance Metrics</h2>
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
                       {[
-                        { label: 'Tank Capacity',    value: parseFloat(activeSensor?.tankLevel)  || 0, color: 'cyan'    },
                         { label: 'Water Quality',    value: waterQuality,                  color: 'blue'    },
                         { label: 'System Efficiency',value: 90,                            color: 'emerald' },
                       ].map(g => (
@@ -591,8 +585,8 @@ export default function SmartGroundwaterDashboard() {
                 <div className="space-y-8">
                   <h2 className="text-2xl font-bold text-white">Live Monitoring System</h2>
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                    <ChartSimulation title="Water Level (Real-time)"   data={[45,45.2,45.4,45.3,45.5,45.7,45.9,46,46.1,45.9,45.7,45.5,45.3]} />
-                    <ChartSimulation title="System Flow Rate (L/min)"  data={[40,42,45,48,50,48,45,42,40,38,35,32,30]} />
+                    <WaterDepthChart readings={depthReadings} />
+                    <ChartSimulation title="Sample Flow Rate (L/min)"  data={[40,42,45,48,50,48,45,42,40,38,35,32,30]} />
                   </div>
                   <RechargeFlowDiagram />
 
@@ -601,10 +595,10 @@ export default function SmartGroundwaterDashboard() {
                     <h3 className="text-white font-semibold mb-4 text-lg">Current Sensor Readings</h3>
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
                       {[
-                        { label: 'Water Level',  value: `${(parseFloat(activeSensor?.waterLevel) || 0).toFixed(2)} m`,     color: 'text-cyan-400'    },
-                        { label: 'Tank Level',   value: `${(parseFloat(activeSensor?.tankLevel)  || 0).toFixed(1)} %`,     color: 'text-blue-400'    },
-                        { label: 'Flow Rate',    value: `${(parseFloat(activeSensor?.flowRate)   || 0).toFixed(1)} L/min`, color: 'text-emerald-400' },
-                        { label: 'Sensor ID',    value: activeSensor?.id ?? '—',                               color: 'text-slate-300'   },
+                        { label: 'Depth', value: depthCm === null ? '—' : `${depthCm.toFixed(2)} cm`, color: 'text-cyan-400' },
+                        { label: 'Surface Distance (ft)', value: distanceFt === null ? '—' : `${distanceFt.toFixed(3)} ft`, color: 'text-blue-400' },
+                        { label: 'Sensor Status', value: sensorStatus || '—', color: 'text-emerald-400' },
+                        { label: 'Sensor Uptime', value: uptimeMs === null ? '—' : `${(uptimeMs / 1000).toFixed(1)} s`, color: 'text-slate-300' },
                       ].map(r => (
                         <div key={r.label} className="bg-slate-800/40 rounded-xl p-4 border border-slate-700/40">
                           <p className="text-slate-400 text-xs mb-1">{r.label}</p>
@@ -658,7 +652,7 @@ export default function SmartGroundwaterDashboard() {
                       <div className="space-y-3 text-sm">
                         <div className="flex justify-between items-center">
                           <span className="text-slate-400">Flow Rate</span>
-                          <span className="text-cyan-400 font-semibold">{(parseFloat(activeSensor?.flowRate) || 0).toFixed(1)} L/min</span>
+                          <span className="text-cyan-400 font-semibold">Unavailable</span>
                         </div>
                         <div className="flex justify-between items-center">
                           <span className="text-slate-400">Recharge Efficiency</span>
@@ -765,8 +759,8 @@ export default function SmartGroundwaterDashboard() {
                         <span className="text-white font-medium">{userData?.email ?? auth.currentUser?.email ?? '—'}</span>
                       </div>
                       <div className="flex justify-between items-center p-4 bg-slate-800/30 rounded-lg">
-                        <span className="text-slate-400">Sensors Registered</span>
-                        <span className="text-cyan-400 font-semibold">{sensors.length}</span>
+                        <span className="text-slate-400">Sensor Feed Path</span>
+                        <span className="text-cyan-400 font-semibold">{SENSOR_PATH}</span>
                       </div>
                     </div>
                   </div>
