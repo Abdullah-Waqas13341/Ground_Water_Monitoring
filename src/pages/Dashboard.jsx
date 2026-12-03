@@ -16,7 +16,7 @@ import { CartesianGrid, Line, LineChart as DepthLineChart, ResponsiveContainer, 
 import Reports from './Reports';
 
 const DEPTH_HISTORY_LIMIT = 120;
-const SENSOR_PATH = process.env.REACT_APP_FIREBASE_SENSOR_PATH?.trim() || 'latest';
+const SENSOR_PATH = process.env.REACT_APP_FIREBASE_SENSOR_PATH?.trim() || 'FYDP/latest';
 
 function readNonNegativeNumber(value) {
   if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) {
