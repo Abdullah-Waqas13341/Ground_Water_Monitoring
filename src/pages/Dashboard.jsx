@@ -16,7 +16,6 @@ import { CartesianGrid, Line, LineChart as DepthLineChart, ResponsiveContainer, 
 import Reports from './Reports';
 
 const DEPTH_HISTORY_LIMIT = 120;
-const SENSOR_DATABASE_URL = process.env.REACT_APP_FIREBASE_DATABASE_URL?.trim();
 const SENSOR_PATH = process.env.REACT_APP_FIREBASE_SENSOR_PATH?.trim() || 'latest';
 
 function readNonNegativeNumber(value) {
@@ -139,13 +138,8 @@ export default function SmartGroundwaterDashboard() {
   }, []);
 
   useEffect(() => {
-    if (!SENSOR_DATABASE_URL) {
-      setSensorMessage('The Firebase Realtime Database URL is missing.');
-      return;
-    }
-
     try {
-      const sensorRef = ref(getDatabase(app, SENSOR_DATABASE_URL), SENSOR_PATH);
+      const sensorRef = ref(getDatabase(app), SENSOR_PATH);
       return onValue(sensorRef, snapshot => {
         const reading = snapshot.val();
         const depth = readDepthCm(reading);
